@@ -1,0 +1,16 @@
+[project]
+name = "phone_detect"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["flet"]
+
+[tool.flet]
+org = "com.example"
+product = "PhoneDetect"
+
+[tool.flet.android.permission]
+"android.permission.INTERNET" = true
+"android.permission.POST_NOTIFICATIONS" = true
+"android.permission.CAMERA" = true
+"android.permission.READ_PHONE_STATE" = true
+"android.permission.ACCESS_NETWORK_STATE" = true
