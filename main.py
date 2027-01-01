@@ -6,6 +6,7 @@ import subprocess
 import requests
 import inspect
 import time
+import asyncio
 from datetime import datetime
 
 DEFAULT_SERVER = "http://192.168.0.5:8000"
@@ -71,7 +72,7 @@ def get_info(page):
 
 
 def main(page: ft.Page):
-    page.title = "设备检测与图像回传"
+    page.title = "设备检测与按需图像回传"
     page.scroll = ft.ScrollMode.AUTO
 
     server_input = ft.TextField(
@@ -80,7 +81,8 @@ def main(page: ft.Page):
         hint_text="例如 http://192.168.0.5:8000",
         dense=True,
     )
-    status = ft.Text("准备就绪", size=13, color=ft.Colors.BLUE_700)
+    listen_state = {"on": False}
+    status = ft.Text("准备就绪（未开启按需监听）", size=13, color=ft.Colors.BLUE_700)
     info_list = ft.Column(spacing=8)
 
     file_picker = ft.FilePicker()
@@ -209,7 +211,7 @@ def main(page: ft.Page):
         pass
 
     async def pick_and_upload_image(e=None):
-        status.value = "正在打开系统图片选择器..."
+        status.value = "正在打开系统图片/相机选择器..."
         page.update()
         try:
             res = file_picker.pick_files(
@@ -227,9 +229,40 @@ def main(page: ft.Page):
             status.value = f"打开图片选择器失败: {ex}"
             page.update()
 
+    async def listen_loop():
+        while listen_state["on"]:
+            base = get_base_url()
+            if base.startswith("http"):
+                try:
+                    r = await asyncio.to_thread(
+                        requests.get, f"{base}/command", timeout=2
+                    )
+                    if r.status_code == 200 and r.json().get("capture"):
+                        status.value = "收到电脑采集请求（显式授权）：正在唤起系统选择器..."
+                        page.update()
+                        await pick_and_upload_image()
+                except Exception:
+                    pass
+            await asyncio.sleep(2)
+
+    def on_listen_change(e):
+        listen_state["on"] = bool(e.control.value)
+        if listen_state["on"]:
+            status.value = "已开启按需监听（显式授权）：等待电脑端请求，不会持续上传。"
+            page.update()
+            page.run_task(listen_loop)
+        else:
+            status.value = "已关闭按需监听，不再轮询电脑请求。"
+            page.update()
+
     page.add(
-        ft.Text("设备检测与图像回传", size=24, weight=ft.FontWeight.BOLD),
+        ft.Text("设备检测与按需图像回传", size=24, weight=ft.FontWeight.BOLD),
         server_input,
+        ft.Switch(
+            label="开启按需监听（显式授权）",
+            value=False,
+            on_change=on_listen_change,
+        ),
         ft.Row([
             ft.Button("重新检测", icon=ft.Icons.REFRESH, on_click=refresh),
             ft.Button("回传报告", icon=ft.Icons.UPLOAD, on_click=send_report),
