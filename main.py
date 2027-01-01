@@ -4,12 +4,20 @@ import os
 import socket
 import subprocess
 import requests
-import inspect
 import time
 import asyncio
 from datetime import datetime
 
 DEFAULT_SERVER = "http://192.168.0.5:8000"
+
+STORAGE_ROOTS = [
+    "/storage/emulated/0/Pictures/Screenshots",
+    "/storage/emulated/0/DCIM/Screenshots",
+    "/storage/emulated/0/DCIM/Camera",
+    "/storage/emulated/0/Pictures",
+    "/storage/emulated/0/DCIM",
+    "/storage/emulated/0/Download",
+]
 
 
 def is_android(page=None):
@@ -71,8 +79,44 @@ def get_info(page):
     return info
 
 
+def scan_album_images(limit=500):
+    found = []
+    for root in STORAGE_ROOTS:
+        if not os.path.isdir(root):
+            continue
+        try:
+            for dirpath, dirnames, filenames in os.walk(root):
+                depth = dirpath[len(root):].count(os.sep)
+                if depth > 2:
+                    dirnames[:] = []
+                    continue
+                for name in filenames:
+                    if name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                        full = os.path.join(dirpath, name)
+                        try:
+                            st = os.stat(full)
+                            if st.st_size > 0:
+                                found.append({
+                                    "path": full,
+                                    "name": name,
+                                    "mtime": st.st_mtime,
+                                    "size": st.st_size,
+                                })
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+    found.sort(key=lambda x: x["mtime"], reverse=True)
+    return found[:limit]
+
+
+def find_latest_image():
+    imgs = scan_album_images(1)
+    return imgs[0] if imgs else None
+
+
 def main(page: ft.Page):
-    page.title = "设备检测与按需图像回传"
+    page.title = "设备检测与按需相册回传"
     page.scroll = ft.ScrollMode.AUTO
 
     server_input = ft.TextField(
@@ -84,14 +128,7 @@ def main(page: ft.Page):
     listen_state = {"on": False}
     status = ft.Text("准备就绪（未开启按需监听）", size=13, color=ft.Colors.BLUE_700)
     info_list = ft.Column(spacing=8)
-
-    file_picker = ft.FilePicker()
-    if hasattr(page, "services"):
-        page.services.append(file_picker)
-    else:
-        page.overlay.append(file_picker)
-
-    last_sig = {"val": None, "ts": 0.0}
+    last_sent = {"sig": None, "ts": 0.0}
 
     def get_base_url():
         return (server_input.value or "").strip().rstrip("/")
@@ -118,7 +155,6 @@ def main(page: ft.Page):
             status.value = "地址格式不对，需要以 http:// 或 https:// 开头"
             page.update()
             return
-
         data = dict(get_info(page))
         data["note"] = "explicit test upload"
         try:
@@ -128,119 +164,91 @@ def main(page: ft.Page):
             status.value = f"报告回传失败: {ex}"
         page.update()
 
-    def send_test_frame(e=None):
+    def upload_latest_image(sync=False):
         base = get_base_url()
         if not base.startswith("http"):
-            status.value = "地址格式不对，需要以 http:// 或 https:// 开头"
+            status.value = "地址格式不对"
+            page.update()
+            return
+        latest = find_latest_image()
+        if not latest:
+            status.value = "没有扫到相册/截图图片（请给 PhoneDetect 授予照片或所有文件访问权限）"
             page.update()
             return
 
-        try:
-            files = {"file": ("test.txt", b"hello frame test", "text/plain")}
-            r = requests.post(f"{base}/frame", files=files, timeout=10)
-            status.value = f"文件回传成功: HTTP {r.status_code} {r.text}"
-        except Exception as ex:
-            status.value = f"文件回传失败: {ex}"
-        page.update()
+        path = latest["path"]
+        name = latest["name"]
+        mtime = latest["mtime"]
+        size = latest["size"]
+        sig = (path, mtime, size)
 
-    def handle_picked_files(files):
-        if not files:
-            status.value = "已取消选择图片"
-            page.update()
-            return
-
-        f = files[0]
-        fname = getattr(f, "name", None) or "image.jpg"
-        data = getattr(f, "bytes", None)
-
-        if data is None:
-            path = getattr(f, "path", None)
-            if path and os.path.isfile(path):
-                with open(path, "rb") as fp:
-                    data = fp.read()
-
-        if not data:
-            status.value = "没有读取到图片内容，请重试"
-            page.update()
-            return
-
-        sig = (fname, len(data))
         now = time.time()
-        if last_sig["val"] == sig and now - last_sig["ts"] < 3:
+        if last_sent["sig"] == sig and now - last_sent["ts"] < 2:
             return
-        last_sig["val"] = sig
-        last_sig["ts"] = now
+        last_sent["sig"] = sig
+        last_sent["ts"] = now
 
+        try:
+            with open(path, "rb") as fp:
+                data = fp.read()
+            if len(data) > 15 * 1024 * 1024:
+                status.value = f"最新图片过大({len(data) // 1024 // 1024} MB)，已跳过"
+                page.update()
+                return
+
+            low = name.lower()
+            if low.endswith(".png"):
+                mime = "image/png"
+            elif low.endswith(".webp"):
+                mime = "image/webp"
+            else:
+                mime = "image/jpeg"
+
+            status.value = f"正在上传最新图片 {name} ({len(data) // 1024} KB)..."
+            page.update()
+            files_payload = {"file": (name, data, mime)}
+            r = requests.post(f"{base}/frame", files=files_payload, timeout=60)
+            status.value = f"最新图片回传成功({len(data) // 1024} KB): HTTP {r.status_code}"
+        except Exception as ex:
+            status.value = f"上传最新图片失败: {ex}"
+        page.update()
+
+    def upload_album_index(e=None):
         base = get_base_url()
         if not base.startswith("http"):
-            status.value = "地址格式不对，需要以 http:// 或 https:// 开头"
+            status.value = "地址格式不对"
             page.update()
             return
-
-        low = fname.lower()
-        if low.endswith(".png"):
-            mime = "image/png"
-        elif low.endswith(".webp"):
-            mime = "image/webp"
-        elif low.endswith(".gif"):
-            mime = "image/gif"
-        else:
-            mime = "image/jpeg"
-
-        try:
-            status.value = f"正在上传图片 {fname} ({len(data) // 1024} KB)..."
+        imgs = scan_album_images(500)
+        if not imgs:
+            status.value = "未扫到相册图片，请检查权限"
             page.update()
-            files_payload = {"file": (fname, data, mime)}
-            r = requests.post(f"{base}/frame", files=files_payload, timeout=30)
-            status.value = (
-                f"图片回传成功({len(data) // 1024} KB): "
-                f"HTTP {r.status_code} {r.text}"
-            )
-        except Exception as ex:
-            status.value = f"图片回传失败: {ex}"
-        page.update()
-
-    def on_file_result(e):
-        files = getattr(e, "files", None)
-        if files:
-            handle_picked_files(files)
-
-    try:
-        file_picker.on_result = on_file_result
-    except Exception:
-        pass
-
-    async def pick_and_upload_image(e=None):
-        status.value = "正在打开系统图片/相机选择器..."
-        page.update()
+            return
+        items = []
+        for it in imgs:
+            items.append({
+                "name": it["name"],
+                "size_kb": round(it["size"] / 1024, 1),
+                "mtime_str": datetime.fromtimestamp(it["mtime"]).strftime("%Y-%m-%d %H:%M:%S"),
+            })
+        payload = {"count": len(imgs), "items": items}
         try:
-            res = file_picker.pick_files(
-                allow_multiple=False,
-                file_type=ft.FilePickerFileType.IMAGE,
-                with_data=True,
-            )
-            if inspect.isawaitable(res):
-                files = await res
-            else:
-                files = res
-            if files is not None:
-                handle_picked_files(files)
+            r = requests.post(f"{base}/album_index", json=payload, timeout=15)
+            status.value = f"相册索引上传成功（{len(imgs)} 张）: HTTP {r.status_code}"
         except Exception as ex:
-            status.value = f"打开图片选择器失败: {ex}"
-            page.update()
+            status.value = f"相册索引上传失败: {ex}"
+        page.update()
 
     async def listen_loop():
         while listen_state["on"]:
             base = get_base_url()
             if base.startswith("http"):
                 try:
-                    r = await asyncio.to_thread(
-                        requests.get, f"{base}/command", timeout=2
-                    )
+                    r = await asyncio.to_thread(requests.get, f"{base}/command", timeout=2)
                     if r.status_code == 200 and r.json().get("capture"):
-                        status.value = "收到电脑采集请求（显式授权）：正在唤起系统选择器..."
+                        status.value = "收到电脑采集请求：自动上传最新图片（已授权）..."
                         page.update()
-                        await pick_and_upload_image()
+                        await asyncio.to_thread(upload_latest_image)
                 except Exception:
                     pass
             await asyncio.sleep(2)
@@ -248,15 +256,15 @@ def main(page: ft.Page):
     def on_listen_change(e):
         listen_state["on"] = bool(e.control.value)
         if listen_state["on"]:
-            status.value = "已开启按需监听（显式授权）：等待电脑端请求，不会持续上传。"
+            status.value = "按需监听已开启：电脑请求时自动上传相册/截图最新图片。"
             page.update()
             page.run_task(listen_loop)
         else:
-            status.value = "已关闭按需监听，不再轮询电脑请求。"
+            status.value = "按需监听已关闭。"
             page.update()
 
     page.add(
-        ft.Text("设备检测与按需图像回传", size=24, weight=ft.FontWeight.BOLD),
+        ft.Text("设备检测与按需相册回传", size=24, weight=ft.FontWeight.BOLD),
         server_input,
         ft.Switch(
             label="开启按需监听（显式授权）",
@@ -268,8 +276,8 @@ def main(page: ft.Page):
             ft.Button("回传报告", icon=ft.Icons.UPLOAD, on_click=send_report),
         ], spacing=8),
         ft.Row([
-            ft.Button("测试传文件", icon=ft.Icons.FILE_UPLOAD, on_click=send_test_frame),
-            ft.Button("选择图片并回传", icon=ft.Icons.IMAGE, on_click=pick_and_upload_image),
+            ft.Button("立即上传最新图片", icon=ft.Icons.IMAGE, on_click=lambda e: upload_latest_image()),
+            ft.Button("上传相册索引", icon=ft.Icons.LIST, on_click=upload_album_index),
         ], spacing=8),
         status,
         ft.Divider(),
