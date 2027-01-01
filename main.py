@@ -4,6 +4,8 @@ import os
 import socket
 import subprocess
 import requests
+import inspect
+import time
 from datetime import datetime
 
 DEFAULT_SERVER = "http://192.168.0.5:8000"
@@ -69,7 +71,7 @@ def get_info(page):
 
 
 def main(page: ft.Page):
-    page.title = "设备检测与回传"
+    page.title = "设备检测与图像回传"
     page.scroll = ft.ScrollMode.AUTO
 
     server_input = ft.TextField(
@@ -81,8 +83,16 @@ def main(page: ft.Page):
     status = ft.Text("准备就绪", size=13, color=ft.Colors.BLUE_700)
     info_list = ft.Column(spacing=8)
 
+    file_picker = ft.FilePicker()
+    if hasattr(page, "services"):
+        page.services.append(file_picker)
+    else:
+        page.overlay.append(file_picker)
+
+    last_sig = {"val": None, "ts": 0.0}
+
     def get_base_url():
-        return server_input.value.strip().rstrip("/")
+        return (server_input.value or "").strip().rstrip("/")
 
     def refresh(e=None):
         info_list.controls.clear()
@@ -131,8 +141,94 @@ def main(page: ft.Page):
             status.value = f"文件回传失败: {ex}"
         page.update()
 
+    def handle_picked_files(files):
+        if not files:
+            status.value = "已取消选择图片"
+            page.update()
+            return
+
+        f = files[0]
+        fname = getattr(f, "name", None) or "image.jpg"
+        data = getattr(f, "bytes", None)
+
+        if data is None:
+            path = getattr(f, "path", None)
+            if path and os.path.isfile(path):
+                with open(path, "rb") as fp:
+                    data = fp.read()
+
+        if not data:
+            status.value = "没有读取到图片内容，请重试"
+            page.update()
+            return
+
+        sig = (fname, len(data))
+        now = time.time()
+        if last_sig["val"] == sig and now - last_sig["ts"] < 3:
+            return
+        last_sig["val"] = sig
+        last_sig["ts"] = now
+
+        base = get_base_url()
+        if not base.startswith("http"):
+            status.value = "地址格式不对，需要以 http:// 或 https:// 开头"
+            page.update()
+            return
+
+        low = fname.lower()
+        if low.endswith(".png"):
+            mime = "image/png"
+        elif low.endswith(".webp"):
+            mime = "image/webp"
+        elif low.endswith(".gif"):
+            mime = "image/gif"
+        else:
+            mime = "image/jpeg"
+
+        try:
+            status.value = f"正在上传图片 {fname} ({len(data) // 1024} KB)..."
+            page.update()
+            files_payload = {"file": (fname, data, mime)}
+            r = requests.post(f"{base}/frame", files=files_payload, timeout=30)
+            status.value = (
+                f"图片回传成功({len(data) // 1024} KB): "
+                f"HTTP {r.status_code} {r.text}"
+            )
+        except Exception as ex:
+            status.value = f"图片回传失败: {ex}"
+        page.update()
+
+    def on_file_result(e):
+        files = getattr(e, "files", None)
+        if files:
+            handle_picked_files(files)
+
+    try:
+        file_picker.on_result = on_file_result
+    except Exception:
+        pass
+
+    async def pick_and_upload_image(e=None):
+        status.value = "正在打开系统图片选择器..."
+        page.update()
+        try:
+            res = file_picker.pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.IMAGE,
+                with_data=True,
+            )
+            if inspect.isawaitable(res):
+                files = await res
+            else:
+                files = res
+            if files is not None:
+                handle_picked_files(files)
+        except Exception as ex:
+            status.value = f"打开图片选择器失败: {ex}"
+            page.update()
+
     page.add(
-        ft.Text("设备检测与回传", size=26, weight=ft.FontWeight.BOLD),
+        ft.Text("设备检测与图像回传", size=24, weight=ft.FontWeight.BOLD),
         server_input,
         ft.Row([
             ft.Button("重新检测", icon=ft.Icons.REFRESH, on_click=refresh),
@@ -140,6 +236,7 @@ def main(page: ft.Page):
         ], spacing=8),
         ft.Row([
             ft.Button("测试传文件", icon=ft.Icons.FILE_UPLOAD, on_click=send_test_frame),
+            ft.Button("选择图片并回传", icon=ft.Icons.IMAGE, on_click=pick_and_upload_image),
         ], spacing=8),
         status,
         ft.Divider(),
